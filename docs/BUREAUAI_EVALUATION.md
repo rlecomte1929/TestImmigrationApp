@@ -562,6 +562,375 @@ cruft/ vite.config.ts, index.html, components.json(src refs), lovable-tagger
 
 ---
 
-*Generated as a draft knowledge artifact for the ReloPass evaluation. Refine in round-2, then
-treat as canonical and/or split into per-domain briefs (retrieval, data-model, frontend,
-integrations).*
+> **Appendices B–E below are the full, unabridged analysis** that the executive report
+> (§1–14) was synthesized from. They are preserved here so every finding is in one file.
+> B = frontend deep-dive · C = data/retrieval/type-system deep-dive ·
+> D = routes/integrations/config/history deep-dive · E = sprint history & key code excerpts.
+
+---
+
+## Appendix B — Frontend / UI layer (full deep-dive)
+
+### B.1 Root layout & providers
+- `app/layout.tsx` — Next.js 14 root layout; wraps all pages in `<Providers>`; meta/OpenGraph
+  (title "Bureaucracy Navigator").
+- `app/providers.tsx` — client provider stack: `QueryClientProvider` (`@tanstack/react-query`
+  v5, single `QueryClient` via `useState`), Radix `TooltipProvider`, **dual** toasters
+  (`<Toaster/>` Radix + `<Sonner/>`).
+- `app/globals.css` — Tailwind + CSS vars. `--primary: 0 0% 10%` (near-black),
+  `--accent-orange: 15 100% 60%`, `--radius: 0.875rem`. Fonts: Instrument Sans (headings),
+  Inter (body), Crimson Pro (serif). Sidebar + shadow utilities.
+
+### B.2 Root page & view-state machine — `app/page.tsx` (HomePage)
+State:
+```ts
+const [view, setView] = useState<"landing"|"intake"|"loading"|"dashboard">("landing");
+const [loadingStage, setLoadingStage] = useState<"preparing"|"processing"|"generating">("preparing");
+const [sessionId, setSessionId] = useState<string|null>(null);
+const [questions, setQuestions] = useState<IntakeQuestion[]>([]);
+const [defaultAnswers, setDefaultAnswers] = useState<Record<string,string>>({});
+const [plan, setPlan] = useState<AgentPlan|null>(null);
+const [error, setError] = useState<string|null>(null);
+const [input, setInput] = useState("");
+```
+Flow: Landing (hero + textarea + template carousel) → `POST /api/intake/start {prompt,templateId?}`
+→ `{sessionId, questions, defaultAnswers}` (soft 800ms transition) → intake questions →
+`POST /api/intake/complete {sessionId, answers}` (simulated stage progression
+preparing→processing(2s)→generating) → `<Dashboard plan={plan}/>`.
+Template cards (lines ~15–60): pre-filled tiles (H-1B document kit, 482 AAT appeal, PH nurse→Berlin)
+with lucide icons; `handleTemplateClick → handleStart(prompt, templateId)`.
+
+### B.3 Intake wizard — `components/onboarding/QuestionFlow.tsx`
+- 5 question types: `text`, `radio`, `select`, `date`, plus fallback set if none provided.
+- Options from `COUNTRY_OPTIONS`, `IMMIGRATION_STATUS_OPTIONS`.
+- Radix `<Progress>` bar = `(currentQuestion+1)/total*100`.
+- `date` type uses Popover + Calendar (`react-day-picker`, `date-fns`).
+- Answers persisted in `answers` keyed by `question.id`, seeded from `defaultAnswers`.
+- `handleNext` → on last question `onComplete({...answers, initialPrompt})`; `handleBackClick`
+  → back or `onBack?.()` to landing. Fixed top context box shows prompt + answered pills.
+
+### B.4 Dashboard shell — `components/dashboard/DashboardRoot.tsx`
+State: `workstreams`, `selectedWorkstream`, `selectedStep`, `context`, `sidebarOpen`,
+`chatOpen`, `chatQuery`.
+Layout: `react-resizable-panels` 3-pane (sidebar 20% [15–30], center 55–80%, chat 25% [20–40]
+when open) with 1px `PanelResizeHandle`. Mobile: `<Sheet>` sidebar + absolute chat overlay
+(`w-[85vw] max-w-sm`). Handlers: `handleSelectWorkstream` (auto-selects first in-progress/pending
+step), `handleAskFurther` (opens chat with selection query), `handleStepStatusUpdate` (recomputes
+workstream progress from completed-task ratio). HITL amber banner when `plan.hitl?.required`.
+
+### B.5 Sidebar & workstream cards
+- `DashboardSidebar.tsx` — left panel wrapper, "WORKSTREAMS" heading,
+  `hsl(var(--sidebar-background))`.
+- `WorkstreamCard.tsx` — SVG circular progress (animated `strokeDashoffset`, center % text),
+  dynamic `LucideIcons[workstream.icon]` (fallback `FileText`), per-step progress dots (filled if
+  `status==='complete'`), selected vs unselected styling.
+
+### B.6 Step detail — `components/dashboard/StepDetails.tsx` (~830 lines, densest component)
+Props: `{step, workstream?, plan?, onAskFurther?, onStepStatusUpdate?}`.
+Sections:
+1. Header — workstream title, description, deadline/estimated-time pills (Calendar/Clock icons).
+2. Instructions accordion (Radix `Accordion type="single" collapsible`): numbered badge +
+   instruction text + status dropdown (`incomplete|pending|complete`, color via `getStatusColor`),
+   content = summary box (scenario badge via `SCENARIO_BADGE_CLASSES`, summary from
+   `step.description`→source excerpt), highlight chips (fees/processingTime/formNumbers/officeHours
+   aggregated across sources), website link pills, source dossier cards (title link, excerpt,
+   type badge, metadata chips), office address w/ Google Maps link.
+3. Action buttons — **Calendar** (dialog → generates events for main deadline + step deadlines +
+   timeline items → opens Google Calendar URLs), **Email Report** (dialog → `POST /api/email-report`),
+   **Mark Complete** (disabled until all instructions complete).
+4. Text-selection popover — `useTextSelection()` shows "Ask Further" at cursor →
+   `onAskFurther(selectedText)` opens chat.
+State: `completionStatus`, `emailStatus(idle|sending|sent|error)`, `userEmail`,
+`calendarStatus(idle|generating|success|error)`.
+
+### B.7 Chat — `components/dashboard/ChatPanel.tsx`
+Props `{isOpen, onClose, initialQuery?}`. Streams from
+`${NEXT_PUBLIC_SUPABASE_URL}/functions/v1/chat-assistant` (Bearer `NEXT_PUBLIC_SUPABASE_ANON_KEY`),
+body `{messages:[...history, userMessage]}`. SSE: `response.body.getReader()` → `TextDecoder` →
+parse `data:` lines → `parsed.choices[0].delta.content` accumulate → live `setMessages`.
+Post-process: `tidyText` (dedupe headers, collapse blanks, strip "ask burt"/"bureau ai" echoes),
+`trimToSentence`. Render user (right/dark) vs assistant (left/muted, `react-markdown`+`remark-gfm`),
+`Loader2` spinner, textarea Enter-to-send. `useEffect` auto-sends `initialQuery` when panel opens
+with empty history (text-selection bridge).
+
+### B.8 Shared headers & hooks
+- `shared/SecondaryHeader.tsx` — sticky `top-14`, prompt summary + removable context pills
+  (visaType/deadline/currentStatus/location) each with X button + `onRemoveContext`.
+- `shared/Header.tsx` — dashboard sticky header (logo, settings/user icons).
+- `landing/LandingHeader.tsx` — fixed transparent header (logo, nav links, login/signup).
+- `hooks/use-toast.ts` — reducer-based toast (`TOAST_LIMIT=1`, long remove delay).
+- `hooks/useTextSelection.tsx` — `selectionchange` listener → `{selectedText, position,
+  clearSelection}`; position from bounding rect; powers StepDetails "Ask Further".
+- `hooks/use-mobile.tsx` — `useIsMobile()` via `matchMedia` @768px.
+
+### B.9 UI stack
+shadcn/ui (Button, Card, Input, Textarea, Badge, RadioGroup, Select, Checkbox, Switch, Calendar,
+Accordion, Tabs, Collapsible, Sheet, Dialog, Drawer, DropdownMenu, ContextMenu, Avatar, Progress,
+Skeleton, Alert, HoverCard, Tooltip, Table, Carousel/embla, Resizable, Command/cmdk) over Radix
+primitives. Icons: `lucide-react` (primary), `@phosphor-icons/react` (light). Styling: Tailwind +
+`@tailwindcss/typography`, `class-variance-authority`, `tailwind-merge` (`cn()`),
+`tailwindcss-animate`. Markdown: `react-markdown` + `remark-gfm`. Also Sonner, `date-fns`,
+`react-day-picker`, `recharts` (present, not visibly used), `vaul`.
+
+### B.10 Client → server data flow
+1. `POST /api/intake/start` `{prompt, templateId?}` → `{sessionId, questions, defaultAnswers?}`.
+2. `POST /api/intake/complete` `{sessionId, answers}` → `{status, plan}` (HITL fallback on error).
+3. `POST /api/email-report` `{plan, userEmail}` → `{message, recipient}` (SMTP/nodemailer).
+4. `POST /api/calendar-events` `{plan}` → `{message, events, totalEvents}` (Google Calendar URLs).
+5. Edge `/functions/v1/chat-assistant` `{messages}` → SSE stream.
+State: component-local `useState` + React Query provider; backend in-memory session Map.
+
+### B.11 Component hierarchy
+```
+app/page.tsx (HomePage)
+├── landing/LandingHeader.tsx
+├── onboarding/QuestionFlow.tsx
+├── ui/loading-animation.tsx
+└── dashboard/DashboardRoot.tsx (Dashboard)
+    ├── shared/Header.tsx
+    ├── shared/SecondaryHeader.tsx
+    ├── dashboard/DashboardSidebar.tsx → WorkstreamCard.tsx
+    ├── dashboard/StepDetails.tsx (useTextSelection, accordion/dialog/dropdown/popover)
+    └── dashboard/ChatPanel.tsx (scroll-area, textarea, react-markdown+remark-gfm)
+```
+
+---
+
+## Appendix C — Data ingestion, retrieval & type system (full deep-dive)
+
+### C.1 Scraping layer
+- **`lib/ai/firecrawl.ts`** — `firecrawlScrape(url, attempt=1): Promise<ExtractedDocument|null>`.
+  `ExtractedDocument = {title?, url, markdown?, html?}`. Base `FIRECRAWL_BASE_URL`
+  (default `https://api.firecrawl.dev`), Bearer `FIRECRAWL_API_KEY`, `POST /v1/scrape
+  {url, formats:["markdown"]}`. Retries: `MAX_RETRIES=4`, base `1500ms`; 429 → parse
+  `retry after Xs`; 5xx → exp-backoff + jitter; returns `null` if no key/parse fail.
+- **`lib/ai/google-search.ts`** — `googleSearch(query, limit=10): Promise<SearchResult[]>`.
+  `SearchResult = {title, url, snippet?}`. Google Custom Search v1 (`GOOGLE_SEARCH_API_KEY` +
+  `GOOGLE_SEARCH_ENGINE_ID`), max 10/req, **returns `[]` on error/missing creds (silent)**.
+
+### C.2 Ingestion orchestrator — `lib/data/immigration-scraper.ts` (`ImmigrationScraper`)
+- `splitMarkdownIntoSections` — regex `/^#{2,4}\s+(.*)/` → `{heading, body}[]`, default "Overview".
+- `chunkSection` — paragraph (double-newline) greedy packing; `MAX=1800`, `MIN=250` chars.
+- `createSourcesFromDocument` — one `ImmigrationSource` per chunk; `crypto.randomUUID()`;
+  title = chunk heading + doc title; metadata extraction (see below); `categorizeContent`.
+- `categorizeContent` — regex-based label: `tribunal_process|deadlines|evidence|case_law|
+  legal_arguments|fees|processing_times|requirements|application_process|general`.
+- Metadata extractors: `extractOfficialWebsite` (protocol+hostname), `extractFormNumbers`
+  (`/Form\s+([A-Z0-9-]+)/gi`), `extractFees` (`/\$[\d,]+(?:\.\d{2})?/gi`, first 5),
+  `extractProcessingTime`, `extractOfficeHours` (day-of-week+time, first 3).
+- `scrapeScenario` — loops `scenario.officialSites` (scrape→chunk→sources) then
+  `scenario.searchQueries` (search→scrape→sources); `Set` dedupe; per-query try/catch.
+- `scrapeAllScenarios` — loops `SCENARIO_DEFINITIONS`, init schema, batch-insert per scenario.
+
+### C.3 Vector DB — `lib/ai/weaviate.ts` (`WeaviateClient`, singleton `weaviateClient`)
+- Constructor requires `WEAVIATE_URL`, `WEAVIATE_API_KEY`, `OPENAI_API_KEY` (X-OpenAI-Api-Key
+  header). Class `ImmigrationSource`, vectorizer `text2vec-openai` (model `ada`, v `002`).
+- Properties: scenarioId, title, content, url, countryFrom, countryTo, visaType, category,
+  officialWebsite, formNumbers(text[]), fees, processingTime, officeHours, lastUpdated(date).
+- `initializeSchema` — idempotent; **auto-adds missing properties** to existing class.
+- `addSource` / `addSourcesBatch` (objectsBatcher).
+- `searchSimilar(query, limit=10, threshold=0.7)` — `withNearText`, filter
+  `certainty >= threshold`.
+- `searchByScenario(scenarioId, limit=20)` — `withWhere {path:['scenarioId'], Equal, valueText}`.
+- `deleteAll` — class deleter (reset). `mapGraphResults` extracts `_additional.certainty`.
+
+### C.4 Intake types & options
+- `lib/intake/types.ts` — `QuestionType = text|radio|date|select`; `IntakeQuestion =
+  {id, type, question, placeholder?, options?, helperText?, required?}`.
+- `lib/intake/options.ts` — `Option {value,label}`; `COUNTRY_OPTIONS` (~195), 
+  `IMMIGRATION_STATUS_OPTIONS` (~27: H-1B, F-1, L-1, green card, DACA, …).
+- `lib/intake/questions.ts` — `BASE_QUESTIONS` (visaType radio, deadline date, currentStatus
+  select, location select). `getScenarioSpecificQuestions` branches for USA→AU
+  (australiaSponsorStatus, anzscoOccupation, skillsAssessmentStatus), BR→Berlin
+  (berlinEmploymentContract, grossSalaryEur, degreeRecognitionStatus), USA→UK Graduate
+  (courseCompletionNotified, brpExpiryDate, graduateDependants). `generateIntakeQuestions`
+  appends 2–3 gpt-4o follow-ups (json_schema, temp 0); `getRelevantBaseQuestions` drops
+  `visaType` when scenario known or prompt names a visa.
+
+### C.5 Sessions — `lib/intake/session-store.ts`
+`SessionStatus = collecting|processing|needs_human|ready|error`. `IntakeSession`
+= `{id, prompt, templateId?, scenarioId?, questions, answers, status, createdAt, updatedAt,
+plan?, hitlMessage?, missingFacts?, templatePlan?}`. `SessionStore` = `Map`; persisted via
+`globalThis.__sessionStore` in dev. `initSession(prompt, templatePlan?)` →
+detect scenario, generate questions, create session (status `collecting`).
+
+### C.6 Domain model — `lib/types.ts` (verbatim shapes)
+```ts
+type VisaType = 'h1b-work'|'f1-student'|'green-card'|'b2-tourist'|'other';
+type StepStatus = 'complete'|'in-progress'|'pending'|'locked';
+type Priority = 'high'|'medium'|'low';
+interface Source { id; title; url; publisher?; type:'official'|'lawyer-verified'|'guide';
+  publishedDate?; lastVerified?; excerpt?; fees?; processingTime?; formNumbers?:string[];
+  officialWebsite?; officeHours?; scenarioId?; }
+interface Step { id; name; status:StepStatus; description?; priority?:Priority; deadline?;
+  estimatedTime?; confidenceScore?:number; instructions?:string[]; visualGuideUrl?;
+  visualCaption?; documentRequired?:boolean; sources?:Source[]; officeAddress?; }
+interface Workstream { id; title; icon; progress:number; steps:Step[];
+  successRate?:{successful:number; total:number}; }
+interface UserContext { visaType; deadline; currentStatus; location; initialPrompt; }
+interface ChecklistItem { id; label; status:StepStatus; notes?; relatedStepId?; sourceId?; }
+interface TimelineItem { id; title; description?; dueDate; sourceId?; }
+interface PlanSummary { headline; overview:string[]; keyMetrics?:{label;value}[]; }
+interface AgentPlan { sessionId; userContext:UserContext; planSummary:PlanSummary;
+  workstreams:Workstream[]; checklist:ChecklistItem[]; timeline:TimelineItem[];
+  sources:Source[]; hitl?:{required:boolean; message; missingFacts?:string[]}; }
+```
+
+### C.7 Templates & mock data
+- `lib/templates/index.ts` — `TemplateSummary {id,title,description,icon,suggestedPrompt}`;
+  `TemplateDefinition extends TemplateSummary {plan:AgentPlan}`. **Only one template**:
+  `h1b-document-kit` → `MOCK_PLAN`. `listTemplates()`, `getTemplatePlan(id)`.
+- `lib/mockData.ts` — `MOCK_PLAN` = full reference `AgentPlan` (sessionId `template-h1b`,
+  H-1B Specialty Occupation; workstreams doc-prep/form-filling/appointment/arrival;
+  keyMetrics fees $710–$960, 3–6 months, premium $1,805; checklist/timeline/sources;
+  `hitl.required=false`).
+
+### C.8 Supabase reality check
+- `integrations/supabase/types.ts` — **auto-generated stub, ZERO tables**
+  (`Tables: {[_ in never]: never}`). Supabase is NOT the datastore.
+- `integrations/supabase/client.ts` — `createClient<Database>(VITE_SUPABASE_URL,
+  VITE_SUPABASE_PUBLISHABLE_KEY, {auth:{storage:localStorage, persistSession:true,
+  autoRefreshToken:true}})` — auth-only, **unused in the data pipeline**, reads `VITE_*` vars.
+
+### C.9 Population scripts (`tsx`)
+- `scripts/populate-database.ts` → `scrapeAllScenarios()` (`npm run populate-db`).
+- `scripts/populate-scenario.ts` → single scenario by CLI arg / `SCENARIO_ID`
+  (`npm run populate-scenario -- <id>`).
+- `scripts/check-database.ts` → `searchSimilar('immigration visa work', 50, 0.1)`, groups by
+  `countryFrom→countryTo (visaType)`, category distribution, sample sources (`npm run check-db`).
+
+### C.10 Critical observations (data layer)
+Automated ingestion (no manual curation step); Weaviate replaces a SQL DB; scenario-first
+everything; in-memory sessions lost on restart; Supabase unconfigured; certainty filtering;
+regex (not learned) categorization; minimal template system; no pagination; robust Firecrawl
+retry vs silent Google failure.
+
+---
+
+## Appendix D — Routes, integrations, config & history (full deep-dive)
+
+### D.1 Remaining API routes
+- `app/api/email-report/route.ts` — validates `{plan,userEmail}`, `generateEmailReport()` +
+  `smtpEmailClient.sendEmail()`; heavy logging; throws if SMTP creds missing.
+- `app/api/calendar-events/route.ts` — `{plan}` → `createEventsFromPlan()`; **demo URLs only**;
+  one event for main deadline + per step deadline + per timeline item; reminders email(1d)+
+  popup(30–60m); TZ hardcoded `America/New_York`.
+- `app/api/templates/route.ts` — `listTemplates()`.
+- `app/api/templates/[id]/route.ts` — `getTemplatePlan(params.id)`, 404 if missing.
+- `app/api/test-gate22/route.ts` — `gate22EmailClient.testConnection()`, filters email tools;
+  **echoes `GATE22_MCP_URL` in error response**.
+- `app/api/debug-gate22/route.ts` — 3 raw tests (GET, MCP `initialize` v2024-11-05,
+  `tools/list`); returns raw bodies; dev-only, no auth.
+
+### D.2 Email integrations
+- `lib/integrations/smtp-email.ts` (**primary**) — Nodemailer; constructor reads
+  `SMTP_HOST/PORT/USER/PASS` (default Gmail 587 TLS); `initialize()` createTransport+verify;
+  `sendEmail()` HTML+text; `htmlToText()`; `generateEmailReport()` inline-CSS HTML (header,
+  overview, per-workstream action items, timeline, footer+disclaimer) w/ `escapeHtml` (XSS).
+- `lib/integrations/gate22-email.ts` (**built, unwired**) — MCP JSON-RPC 2.0 to ACI.dev gateway;
+  `initialize` → `mcp-session-id` header; `callMCP`; `searchTools`/`listTools` (fallback to
+  `SEARCH_TOOLS`); `sendEmail` → `EXECUTE_TOOL {tool_name:'GMAIL__SEND_EMAIL', sender:'me', …}`;
+  special 403 (OAuth expired) handling; resets session each send.
+- **Choice logic:** none — routes import SMTP only; Gate22 reachable only via test/debug routes.
+
+### D.3 Calendar — `lib/integrations/calendar.ts`
+OAuth scaffolding (`GOOGLE_CALENDAR_CLIENT_ID/SECRET/REDIRECT_URI`, default redirect
+`http://localhost:3001/...`) but `createEvent` returns `generateCalendarUrl()` deep-link
+(`calendar.google.com/calendar/render?...`). `createEventsFromPlan` builds events from main
+deadline + step deadlines + timeline; TZ hardcoded.
+
+### D.4 Build/config — dual Vite+Next evidence
+- `vite.config.ts` — **orphaned**: `@vitejs/plugin-react-swc`, `lovable-tagger`, alias
+  `@→./src`, port 8080. Won't work with App Router.
+- `index.html` — stale SPA entry `<script src="/src/main.tsx">`, Lovable og:image.
+- `components.json` — shadcn config referencing `src/index.css` (absent).
+- `tsconfig.json` — correct for Next (`next` plugin, `@/*→./*`).
+- `tailwind.config.ts` — scans `app/**`, `components/**`; `tailwindcss-animate`.
+- `.eslintrc.json` — `next/core-web-vitals`. `postcss.config.js` — tailwind+autoprefixer.
+- `package.json` — `next` scripts only; `lovable-tagger` devDep unused. **Conclusion:** fully
+  migrated to Next.js 14; Vite artifacts are dead weight.
+
+### D.5 Misc root files
+- `headers.txt` / `session_headers.txt` — sample Gate22 MCP response headers (uvicorn server,
+  `mcp-session-id`). `init_response.txt` — sample MCP init (ACI.dev MCP Gateway v0.0.1,
+  "use SEARCH_TOOLS and EXECUTE_TOOL"). `test-email.json` — sample `GMAIL__SEND_EMAIL` payload.
+
+### D.6 Full env inventory
+**Core:** `OPENAI_API_KEY`, `FIRECRAWL_API_KEY` (+`FIRECRAWL_BASE_URL`), `GOOGLE_SEARCH_API_KEY`,
+`GOOGLE_SEARCH_ENGINE_ID`, `WEAVIATE_URL`, `WEAVIATE_API_KEY`.
+**Email:** SMTP (`SMTP_HOST/PORT/USER/PASS`) or Gate22 (`GATE22_MCP_URL`).
+**Calendar (demo):** `GOOGLE_CALENDAR_CLIENT_ID/SECRET/REDIRECT_URI`.
+**Chat:** `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `LOVABLE_API_KEY`
+(Supabase env). **Stale:** `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`.
+**Misc:** `SCENARIO_ID` (script arg), `NODE_ENV` (dev session persistence).
+
+### D.7 Consolidated technical-debt list (16 items)
+Critical: (1) stale `vite.config.ts`, (2) stale `index.html`, (3) in-memory sessions,
+(4) no SMTP/Gate22 switching, (5) calendar demo-only, (6) no rate limiting, (7) no caching,
+(8) no auth. Medium: (9) Weaviate hard-fail on missing env, (10) lazy SMTP init,
+(11) silent Google failure, (12) Firecrawl slow on rate limits. Low: (13) unused
+`lovable-tagger`, (14) hardcoded TZ, (15) naive html→text, (16) prompt-fragility/no versioning.
+
+---
+
+## Appendix E — Sprint history & key code excerpts
+
+### E.1 Build narrative (the three timestamped READMEs)
+- **11pmREADME.md** — Vite→Next.js migration; landing→intake→dashboard; shared providers;
+  H-1B template preload; agent orchestration (questions/session-store/orchestrator); chat panel
+  on Next env vars; lint green. Next steps already flagged: persist sessions (Redis/Supabase),
+  seed Weaviate, store plan history, more templates, add Sentry.
+- **2amREADME.md** — "fully functional"; Google Search + Firecrawl pipeline hardened; GPT-4o
+  structured JSON; multi-stage loading UX; noise-texture backgrounds. Critical fixes: OpenAI
+  `responses.create`→`chat.completions.create`; Firecrawl search→Google+Firecrawl; session
+  hot-reload global; country-specific office locations; richer prompts. Explicit "Production
+  Readiness Gaps": session storage, rate limiting, caching, auth, monitoring. Metrics: session
+  2–4s, plan 20–30s, questions 3–5s.
+- **5amREADME.md** — Weaviate curated KB (3 personas pre-ingested); scenario-aware intake +
+  Weaviate-first retrieval; dossier-style `StepDetails` (scenario badges, fees/processing chips,
+  office maps); Firecrawl retry, schema auto-migrate. Flagged "next feature": Google Calendar
+  OAuth. Demo prompts listed.
+
+### E.2 Key code excerpt — gov-first reranking (`orchestrator.ts:62`)
+```ts
+function toGovFirst(results: SearchResult[]): SearchResult[] {
+  const gov = results.filter((r) =>
+    /\.(gov|gc\.ca|gov\.au|gov\.uk|gouv\.fr|admin\.ch)/i.test(r.url));
+  const others = results.filter((r) => !gov.includes(r));
+  return [...gov, ...others];
+}
+```
+
+### E.3 Key code excerpt — retrieve-first then web fallback (`orchestrator.ts:483`)
+```ts
+export async function buildPlan(session: IntakeSession): Promise<AgentPlan> {
+  let sources = await searchWeaviateFirst(session);        // curated tier
+  if (sources.length === 0) {                              // web fallback
+    const queries = await generateSearchQueries(session);
+    sources = await buildSourceSet(queries);
+  }
+  if (sources.length === 0) throw new Error("No sources collected …"); // fail-closed
+  const plan = await synthesizePlan(session, sources);     // gpt-4o json_schema
+  // … enrichStep() + source hydration …
+}
+```
+
+### E.4 Key code excerpt — scenario scoring (`scenario-config.ts:269`)
+```ts
+// +2 countryFrom, +2 countryTo, +2 per alias group, +2 per keyword; pick best if score >= 4
+if (score > bestScore && score >= 4) { bestScore = score; bestScenario = scenario; }
+```
+
+### E.5 Key code excerpt — chat edge function model (`chat-assistant/index.ts:21`)
+```ts
+fetch("https://ai.gateway.lovable.dev/v1/chat/completions", {
+  headers: { Authorization: `Bearer ${LOVABLE_API_KEY}` },
+  body: JSON.stringify({ model: "google/gemini-2.5-flash", messages: [...], stream: true }),
+});
+```
+
+---
+
+*Generated as a draft knowledge artifact for the ReloPass evaluation. §1–14 are the executive
+synthesis; Appendices B–E are the full underlying analysis. Refine in round-2, then treat as
+canonical and/or split into per-domain briefs (retrieval, data-model, frontend, integrations).*
